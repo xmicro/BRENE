@@ -24,15 +24,18 @@ const configs = [
 	},
 	{
 		id: 'developer_options',
-		action: (enabled) => setFeature(`settings put global development_settings_enabled ${enabled ? 1 : 0}`),
+		android: true,
+		action: (enabled) => setFeature(androidCommand('write', 'developer_options', +enabled)),
 	},
 	{
 		id: 'usb_debugging',
-		action: (enabled) => setFeature(`settings put global adb_enabled ${enabled ? 1 : 0}`),
+		android: true,
+		action: (enabled) => setFeature(androidCommand('write', 'usb_debugging', +enabled)),
 	},
 	{
 		id: 'wireless_debugging',
-		action: (enabled) => setFeature(`settings put global adb_wifi_enabled ${enabled ? 1 : 0}`),
+		android: true,
+		action: (enabled) => setFeature(androidCommand('write', 'wireless_debugging', +enabled)),
 	},
 	{
 		id: 'saturation',
@@ -40,7 +43,8 @@ const configs = [
 	},
 	{
 		id: 'show_refresh_rate',
-		action: (enabled) => setFeature(`service call SurfaceFlinger 1034 i32 ${enabled ? 1 : 0}`),
+		android: true,
+		action: (enabled) => setFeature(androidCommand('write', 'show_refresh_rate', +enabled)),
 	},
 	{
 		id: 'hide_oem_unlocking_toggle',
@@ -48,9 +52,8 @@ const configs = [
 	},
 	{
 		id: 'disable_child_process_restrictions',
-		action: (enabled) => {
-			setFeature(`resetprop -n persist.sys.fflag.override.settings_enable_monitor_phantom_procs ${enabled ? false : true}`)
-		},
+		android: true,
+		action: (enabled) => setFeature(androidCommand('write', 'disable_child_process_restrictions', +enabled)),
 	},
 	{ id: 'pif_props' },
 	{ id: 'rom_props' },
@@ -60,7 +63,11 @@ const configs = [
 	{ id: 'spoof_uname' },
 	{ id: 'spoof_hosts' },
 	{ id: 'hide_addon_d' },
-	{ id: 'shrink_buffer_size' },
+	{
+		id: 'logger_buffer_size',
+		android: true,
+		action: (value) => setFeature(androidCommand('write', 'logger_buffer_size', value)),
+	},
 	{ id: 'custom_spoof_uname' },
 	{ id: 'hide_suspicious_pty' },
 	{ id: 'hide_custom_recovery' },
@@ -296,72 +303,331 @@ exec('susfs show version').then((result) => {
 })
 
 // Helper function to update config
+let configWriteQueue = Promise.resolve()
+function writeConfig(cmd) {
+	const result = configWriteQueue.then(() => exec(cmd))
+	configWriteQueue = result.catch(() => {})
+	return result
+}
+// Quote arguments to the root shell; never interpolate raw input into shell code.
+function shellQuote(value) {
+	return "'" + String(value).replace(/'/g, "'\"'\"'") + "'"
+}
+
+// Extend the existing queued configuration writer with atomic multi-key updates.
 function updateConfig(config, value) {
-	exec(`sed -i "s/^${config}=.*/${config}=${value}/" ${PERSISTENT_DIR}/config.sh`).then((result) => {
-		if (result.errno !== 0) toast('Failed to update config')
-	})
+	if (typeof config === 'string') {
+		// Preserve BRENE's ordinary single-key update behavior.
+		return writeConfig(`sed -i "s/^${config}=.*/${config}=${value}/" ${PERSISTENT_DIR}/config.sh`).then((result) => {
+			if (result.errno !== 0) toast('Failed to update config')
+			return result
+		})
+	}
+	const entries = Object.entries(config)
+	if (!entries.length || entries.some(([key, val]) => !/^config_[a-zA-Z0-9_]+$/.test(key) || !/^[0-9]+$/.test(String(val)))) {
+		return Promise.resolve({ errno: 1, stderr: 'Invalid configuration update' })
+	}
+	const updates = entries.map(([key, val]) => `${key}=${val}`).join(';')
+	const result = writeConfig(`
+		config=${shellQuote(PERSISTENT_DIR + '/config.sh')}
+		tmp=$(mktemp "\${config}.XXXXXX") || exit 1
+		trap 'rm -f "$tmp"' EXIT
+		cp -p "$config" "$tmp" || exit 1
+		awk -v updates=${shellQuote(updates)} '
+			BEGIN {
+				n = split(updates, lines, ";")
+				for (i = 1; i <= n; i++) {
+					key = substr(lines[i], 1, index(lines[i], "=") - 1)
+					pending[key] = lines[i]
+					keys[i] = key
+				}
+			}
+			{ key = substr($0, 1, index($0, "=") - 1) }
+			key in pending { if (!seen[key]++) print pending[key]; next }
+			{ print }
+			END { for (i = 1; i <= n; i++) if (!seen[keys[i]]) print pending[keys[i]] }
+		' "$config" > "$tmp" && mv -f "$tmp" "$config"
+	`)
+	return result
 }
 
 // TEMP
 // Helper function to update config
 function updateConfig2(config, value) {
-	exec(`sed -i "s/^${config}=.*/${config}='${value}'/" ${PERSISTENT_DIR}/config.sh`).then((result) => {
+	writeConfig(`sed -i "s/^${config}=.*/${config}='${value}'/" ${PERSISTENT_DIR}/config.sh`).then((result) => {
 		if (result.errno !== 0) toast('Failed to update config')
 	})
 }
 
 // Helper function to set config immedialtely that no need to reboot
 function setFeature(cmd) {
-	exec(cmd).then((result) => {
+	return exec(cmd).then((result) => {
 		toast(result.errno === 0 ? 'Reboot not required' : result.stderr)
+		return result
 	})
+}
+// Android owns the live value. BRENE owns only an optional boot preference.
+const androidConfigs = configs.filter((config) => config.android)
+const androidControls = new Map()
+let loggerSizes = new Map()
+let androidSettingsBusy = false
+let refreshInFlight = false
+let pendingAndroidRefresh = false
+let bootConfig = null
+
+function androidCommand(...args) {
+	return ['sh', MODDIR + '/android-settings.sh', ...args].map(shellQuote).join(' ')
+}
+
+function validValue(id, value) {
+	if (id !== 'logger_buffer_size') return ['0', '1'].includes(value)
+	return value === '32768' || (typeof value === 'string' && /^[1-9][0-9]{0,8}$/.test(value) && +value >= 65536 && +value <= 268435456)
+}
+
+function loggerLabel(value) {
+	if (value === '32768') return 'Off'
+	const bytes = Number(value)
+	if (bytes % 1048576 === 0) return `${bytes / 1048576} MiB`
+	if (bytes % 1024 === 0) return `${bytes / 1024} KiB`
+	return `${bytes} bytes`
+}
+
+async function loadLoggerPresets() {
+	const result = await exec(androidCommand('presets', 'logger_buffer_size'))
+	if (result.errno !== 0) throw new Error(result.stderr || 'Failed to load logger presets')
+	const presets = new Map()
+	for (const line of result.stdout.trim().split('\n')) {
+		const [value, ...label] = line.split('\t')
+		if (validValue('logger_buffer_size', value)) presets.set(value, label.join('\t') || loggerLabel(value))
+	}
+	if (!presets.size) throw new Error('No logger presets available')
+	loggerSizes = presets
+}
+
+async function syncLoggerOptions(control) {
+	if (!control) return
+	const { element, current } = control
+	const choices = new Map(loggerSizes)
+	// Nonstandard values remain visible, even though they are not Android presets.
+	if (current !== null && !choices.has(current)) choices.set(current, `${loggerLabel(current)} (current)`)
+	const signature = JSON.stringify([...choices])
+	if (control.optionSignature !== signature) {
+		const options = Array.from(choices, ([value, label]) => {
+			const option = document.createElement('md-select-option')
+			option.value = value
+			const headline = document.createElement('div')
+			headline.slot = 'headline'
+			headline.textContent = label
+			option.append(headline)
+			return option
+		})
+		element.replaceChildren(...options)
+		control.optionSignature = signature
+		await Promise.all(options.map((option) => option.updateComplete))
+		await element.updateComplete
+	}
+	if (current !== null) element.value = current
+}
+
+function parseConfig(stdout) {
+	return Object.fromEntries(stdout.split('\n').filter((line) => line.includes('=')).map((line) => {
+		const [key, ...value] = line.split('=')
+		return [key.trim(), value.join('=').trim().replace(/^['"](.*)['"]$/, '$1')]
+	}))
+}
+
+async function readBootConfig() {
+	await configWriteQueue
+	const result = await exec(`cat ${PERSISTENT_DIR}/config.sh`)
+	if (result.errno !== 0) throw new Error('Failed to load')
+	bootConfig = parseConfig(result.stdout)
+	return bootConfig
+}
+
+function valueLabel(id, value) {
+	return id === 'logger_buffer_size' ? (loggerSizes.get(value) || loggerLabel(value)) : value === '1' ? 'ON' : 'OFF'
+}
+
+function renderAndroidControls() {
+	for (const [id, control] of androidControls) {
+		const { element, restore, message, useCurrent, current } = control
+		const saved = bootConfig?.[`config_${id}`]
+		const enabled = bootConfig?.[`config_${id}_restore`] === '1'
+		const readable = current !== null && current !== undefined
+		const conflict = enabled && readable && validValue(id, saved) && saved !== current
+		if (readable) {
+			if (id === 'logger_buffer_size') element.value = current
+			else element.selected = current === '1'
+		}
+		element.disabled = androidSettingsBusy || !readable || (id === 'logger_buffer_size' && !loggerSizes.size)
+		restore.checked = enabled
+		restore.disabled = androidSettingsBusy || !bootConfig || (!enabled && !readable)
+		useCurrent.hidden = !conflict
+		useCurrent.style.display = conflict ? '' : 'none'
+		useCurrent.disabled = androidSettingsBusy || !bootConfig || !readable
+		message.textContent = !readable ? (enabled && validValue(id, saved) ? `Current Android value unavailable. Will restore ${valueLabel(id, saved)} at boot.` : 'Current Android value unavailable.') :
+			!bootConfig ? 'Boot preferences unavailable.' :
+			enabled && !validValue(id, saved) ? 'Invalid saved boot preference; disable or re-enable restoration.' :
+			conflict ? `Currently ${valueLabel(id, current)}. Will restore ${valueLabel(id, saved)} at boot.` :
+			enabled ? `Boot preference: ${valueLabel(id, saved)}` : ''
+	}
+}
+
+async function refreshAndroidSettings() {
+	let values = {}
+	try {
+		const result = await exec(androidCommand('read-all'))
+		// A failed individual read must not hide other successfully read settings.
+		values = parseConfig(result.stdout)
+	} catch { /* All values remain unavailable if the invocation failed. */ }
+	for (const [id, control] of androidControls) {
+		control.current = validValue(id, values[id]) ? values[id] : null
+	}
+	if (!loggerSizes.size) {
+		try { await loadLoggerPresets() }
+		catch (error) { toast(error.message) }
+	}
+	await syncLoggerOptions(androidControls.get('logger_buffer_size'))
+	renderAndroidControls()
+}
+
+async function saveBootPreference(id, enabled, value) {
+	if (!bootConfig || (enabled && !validValue(id, value))) throw new Error('Boot preference unavailable')
+	const updates = { [`config_${id}_restore`]: enabled ? '1' : '0' }
+	if (enabled) updates[`config_${id}`] = value
+	const result = await updateConfig(updates)
+	if (result.errno !== 0) throw new Error(result.stderr || 'Failed to update config')
+	if (enabled) bootConfig[`config_${id}`] = value
+	bootConfig[`config_${id}_restore`] = enabled ? '1' : '0'
+}
+
+// Serialize changes, refreshes and reset so a stale read cannot overwrite the UI.
+async function refreshAndroidView(initialConfig) {
+	refreshInFlight = true
+	try {
+		try { await (initialConfig || readBootConfig()) }
+		catch { bootConfig = null }
+		await refreshAndroidSettings()
+	} finally {
+		refreshInFlight = false
+	}
+}
+
+async function withAndroidControls(task) {
+	if (androidSettingsBusy) { renderAndroidControls(); return }
+	androidSettingsBusy = true
+	renderAndroidControls()
+	try { await task() }
+	catch (error) { toast(error.message || 'Failed to update Android setting') }
+	finally {
+		// Service refresh requests deferred during a non-refresh operation.
+		while (pendingAndroidRefresh) {
+			pendingAndroidRefresh = false
+			try { await refreshAndroidView() }
+			catch (error) { toast(error.message || 'Failed to refresh Android settings') }
+		}
+		androidSettingsBusy = false
+		renderAndroidControls()
+	}
+}
+
+function requestAndroidRefresh() {
+	if (refreshInFlight) return
+	if (androidSettingsBusy) { pendingAndroidRefresh = true; return }
+	void withAndroidControls(refreshAndroidView)
+}
+
+function initializeAndroidControls(initialConfig) {
+	for (const config of androidConfigs) {
+		const element = document.getElementById(config.id)
+		if (!element) continue
+		const row = element.closest('.card-row')
+		if (!row) continue
+		const panel = document.createElement('div')
+		panel.className = 'card-row'
+		const body = document.createElement('div')
+		body.className = 'card-row__body'
+		const label = document.createElement('label')
+		const restore = document.createElement('md-checkbox')
+		restore.setAttribute('aria-label', 'Restore on boot')
+		label.style.display = 'flex'
+		label.style.alignItems = 'center'
+		label.style.gap = '8px'
+		label.append(restore, ' Restore on boot')
+		const message = document.createElement('span')
+		message.className = 'card-row__sub'
+		message.setAttribute('aria-live', 'polite')
+		const useCurrent = document.createElement('md-text-button')
+		useCurrent.style.alignSelf = 'flex-start'
+		useCurrent.textContent = 'Use current value at boot'
+		useCurrent.hidden = true
+		body.append(label, message, useCurrent)
+		panel.append(body)
+		row.after(panel)
+		const control = { element, restore, message, useCurrent, current: null }
+		androidControls.set(config.id, control)
+
+		element.addEventListener('change', () => {
+			const requested = config.id === 'logger_buffer_size' ? element.value : String(+element.selected)
+			void withAndroidControls(async () => {
+				if (!validValue(config.id, requested) || (config.id === 'logger_buffer_size' && !loggerSizes.has(requested))) return
+				let result
+				try { result = await config.action(config.id === 'logger_buffer_size' ? requested : requested === '1') }
+				finally { await refreshAndroidSettings() }
+				if (result?.errno === 0 && control.current === requested && bootConfig?.[`config_${config.id}_restore`] === '1') {
+					await saveBootPreference(config.id, true, control.current)
+				}
+			})
+		})
+		restore.addEventListener('change', () => {
+			const enabled = restore.checked
+			void withAndroidControls(async () => {
+				if (enabled) await refreshAndroidSettings()
+				await saveBootPreference(config.id, enabled, control.current)
+			})
+		})
+		useCurrent.addEventListener('click', () => void withAndroidControls(async () => {
+			await refreshAndroidSettings()
+			await saveBootPreference(config.id, true, control.current)
+		}))
+	}
+	renderAndroidControls()
+	const refresh = requestAndroidRefresh
+	window.addEventListener('focus', refresh)
+	window.addEventListener('pageshow', refresh)
+	document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh() })
+	document.querySelector('[data-tab="android"]')?.addEventListener('click', refresh)
+	void withAndroidControls(() => refreshAndroidView(initialConfig))
+}
+
+// Share the initial configuration read between live and ordinary controls.
+const initialConfig = readBootConfig()
+initializeAndroidControls(initialConfig)
+
+function displayConfigValues(configValues) {
+	document.getElementById('custom_uname_release').value = configValues['config_custom_uname_kernel_release']
+	document.getElementById('custom_uname_version').value = configValues['config_custom_uname_kernel_version']
+	document.getElementById('vbh_text_field').value = configValues['config_spoof_verified_boot_hash']
+	for (const config of configs) {
+		if (config.android) continue
+		const element = document.getElementById(config.id)
+		const value = configValues[`config_${config.id}`]
+		if (element && value !== undefined) element.selected = parseInt(value) === 1
+	}
 }
 
 // Load config and add toggle event
-exec(`cat ${PERSISTENT_DIR}/config.sh`).then((result) => {
-	if (result.errno !== 0) {
-		toast('Failed to load')
-		return
-	}
-
-	const configValues = Object.fromEntries(
-		result.stdout
-			.split('\n')
-			.filter((line) => line.includes('='))
-			.map((line) => {
-				const [key, ...val] = line.split('=')
-				return [
-					key.trim(),
-					val
-						.join('=')
-						.trim()
-						.replace(/^['"](.*)['"]$/, '$1'),
-				]
-			}),
-	)
-
-	// custom uname
-	document.getElementById('custom_uname_release').value = configValues['config_custom_uname_kernel_release']
-	document.getElementById('custom_uname_version').value = configValues['config_custom_uname_kernel_version']
-
-	// Verified Boot Hash
-	document.getElementById('vbh_text_field').value = configValues['config_spoof_verified_boot_hash']
-
-	// toggle
+initialConfig.then((configValues) => {
+	displayConfigValues(configValues)
+	// Only ordinary configuration-based toggles use the original handler.
 	configs.forEach((config) => {
+		if (config.android) return
 		const configId = `config_${config.id}`
 		const element = document.getElementById(config.id)
 		if (!element) return
-
-		const value = configValues[configId]
-		if (value !== undefined) {
-			element.selected = parseInt(value) === 1
-		}
-
-		element.addEventListener('change', async () => {
+		element.addEventListener('change', () => {
 			const enabled = element.selected
-			const newConfigValue = +enabled
-			updateConfig(configId, newConfigValue)
+			updateConfig(configId, +enabled)
 			if (config.action) config.action(enabled)
 		})
 	})
@@ -391,26 +657,23 @@ exec(`cat ${PERSISTENT_DIR}/config.sh`).then((result) => {
 		dialog.show()
 	})
 	dialog.addEventListener('close', () => {
-		if (dialog.returnValue === 'confirm') {
-			exec(`
-				cp -f ${MODDIR}/config.sh ${PERSISTENT_DIR}
-			`).then((result) => {
-				configs.forEach((config) => {
-					const configId = `config_${config.id}`
-					const element = document.getElementById(config.id)
-					if (!element) return
-
-					const value = configValues[configId]
-					if (value !== undefined) {
-						element.selected = parseInt(value) === 1
-					}
-				})
-
-				toast(result.errno === 0 ? 'Success' : result.stderr)
-			})
-		}
+		if (dialog.returnValue !== 'confirm') return
+		if (androidSettingsBusy) { toast('Please retry after the current operation finishes'); return }
+		void withAndroidControls(async () => {
+			const result = await writeConfig(`cp -f ${MODDIR}/config.sh ${PERSISTENT_DIR}`)
+			if (result.errno !== 0) { toast(result.stderr); return }
+			try {
+				displayConfigValues(await readBootConfig())
+			} catch (error) {
+				bootConfig = null
+				throw error
+			} finally {
+				await refreshAndroidSettings()
+			}
+			toast('Success')
+		})
 	})
-})
+}).catch((error) => toast(error.message || 'Failed to load'))
 
 // KSU Module Control
 ;(async () => {

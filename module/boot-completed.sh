@@ -51,45 +51,18 @@ fi
 
 ${KSU_BIN} feature save
 
-# Developer Options
-if [[ "${config_developer_options}" == "1" ]]; then
-	settings put global development_settings_enabled 1
-elif [[ "${config_developer_options}" == "0" ]]; then
-	settings put global development_settings_enabled 0
-fi
-
-# USB Debugging
-if [[ "${config_usb_debugging}" == "1" ]]; then
-	settings put global adb_enabled 1
-elif [[ "${config_usb_debugging}" == "0" ]]; then
-	settings put global adb_enabled 0
-fi
-
-# Wireless Debugging
-if [[ "${config_wireless_debugging}" == "1" ]]; then
-	settings put global adb_wifi_enabled 1
-elif [[ "${config_wireless_debugging}" == "0" ]]; then
-	settings put global adb_wifi_enabled 0
-fi
-
-# Disable Child Process Restrictions
-if [[ "${config_disable_child_process_restrictions}" == "1" ]]; then
-	resetprop -n persist.sys.fflag.override.settings_enable_monitor_phantom_procs false
-fi
+# Android settings: missing restoration flags (including old installs) are off.
+for feature in developer_options usb_debugging wireless_debugging disable_child_process_restrictions show_refresh_rate logger_buffer_size; do
+	# The feature names above are fixed; expand the already loaded configuration.
+	eval 'restore=${config_'"$feature"'_restore:-0}'
+	[[ "$restore" == "1" ]] || continue
+	eval 'value=${config_'"$feature"':-}'
+	sh "${MODDIR}/android-settings.sh" write "$feature" "$value" || echo "BRENE: failed to restore $feature" >&2
+done
 
 # Max Saturation
 if [[ "${config_saturation}" == "1" ]]; then
 	service call SurfaceFlinger 1022 f 2.0
-fi
-
-# Show Refresh Rate
-if [[ "${config_show_refresh_rate}" == "1" ]]; then
-	service call SurfaceFlinger 1034 i32 1
-fi
-
-# Set logcat buffer to 64KiB
-if [[ "${config_shrink_buffer_size}" == "1" ]]; then
-	logcat -G 64K
 fi
 
 # Hide OEM unlocking toggle
