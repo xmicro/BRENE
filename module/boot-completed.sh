@@ -56,15 +56,14 @@ if [[ "${config_saturation}" == "1" ]]; then
 	service call SurfaceFlinger 1022 f 2.0
 fi
 
-# Show Refresh Rate
-if [[ "${config_show_refresh_rate}" == "1" ]]; then
-	service call SurfaceFlinger 1034 i32 1
-fi
-
-# Set logcat buffer to 64KiB
-if [[ "${config_shrink_buffer_size}" == "1" ]]; then
-	logcat -G 64K
-fi
+# Android settings: missing restoration flags (including old installs) are off.
+for feature in show_refresh_rate logger_buffer_size; do
+	# The feature names above are fixed; expand the already loaded configuration.
+	eval 'restore=${config_'"$feature"'_restore:-0}'
+	[[ "$restore" == "1" ]] || continue
+	eval 'value=${config_'"$feature"':-}'
+	sh "${MODDIR}/android-settings.sh" write "$feature" "$value" || echo "BRENE: failed to restore $feature" >&2
+done
 
 # Hide Vector Injection (Xposed Framework)
 if [[ "${config_hide_vector_injection}" == "1" ]]; then

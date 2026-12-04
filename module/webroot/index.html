@@ -405,11 +405,10 @@
 				<div class="card-group">
 					<div class="card-row">
 						<div class="card-row__body">
-							<span class="card-row__title">Set logcat buffer to 64KiB</span>
-							<span class="card-row__sub">Reduce CPU overhead and battery drain by shrinking buffer size</span>
+							<span class="card-row__title">Logger buffer sizes</span>
+							<span class="card-row__sub">Android logging preference</span>
 						</div>
-						<md-switch icons id="shrink_buffer_size"></md-switch>
-						<md-ripple></md-ripple>
+						<md-filled-select id="logger_buffer_size" aria-label="Logger buffer sizes" disabled></md-filled-select>
 					</div>
 
 					<div class="card-row">

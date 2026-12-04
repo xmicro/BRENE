@@ -8,7 +8,14 @@ config_su_compat=1
 config_spoof_uname=1
 config_selinux_hide=1
 config_kernel_umount=1
-config_shrink_buffer_size=1
+# Android-managed settings: stored values are only used with restoration enabled.
+config_logger_buffer_size=262144
+config_developer_options_restore=0
+config_usb_debugging_restore=0
+config_wireless_debugging_restore=0
+config_show_refresh_rate_restore=0
+config_disable_child_process_restrictions_restore=0
+config_logger_buffer_size_restore=0
 config_hide_custom_recovery=1
 config_hide_ksu_directories=1
 config_hide_third_party_apps=1
